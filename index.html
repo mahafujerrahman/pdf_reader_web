@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BookReader — Online PDF Viewer</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%237a5af8' d='M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15.5a2.5 2.5 0 0 1-2.5 2.5H6.5A2.5 2.5 0 0 1 4 18.5zm3-.5h10v12H7a1 1 0 0 0-1 1v-12a1 1 0 0 1 1-1Z'/%3E%3C/svg%3E" />
+  <!-- Tailwind CSS (CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    /* Smooth scrollbar */
+    .thin-scrollbar { scrollbar-width: thin; }
+    .thin-scrollbar::-webkit-scrollbar { height: 8px; width: 8px; }
+    .thin-scrollbar::-webkit-scrollbar-thumb { background: #c7c7d1; border-radius: 9999px; }
+
+    /* Canvas wrapper keeps crisp rendering */
+    #pageCanvas { image-rendering: crisp-edges; image-rendering: -webkit-optimize-contrast; }
+
+    /* Drag overlay */
+    .drop-overlay { pointer-events: none; }
+
+    /* Hide number input spinners */
+    input[type=number]::-webkit-outer-spin-button,
+    input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    input[type=number] { -moz-appearance: textfield; }
+
+    /* Transition helpers */
+    .transition-fast { transition: all 150ms ease; }
+  </style>
+  <!-- PDF.js (CDN) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script>
+    // Configure PDF.js worker
+    if (window['pdfjsLib']) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
+  </script>
+</head>
+<body class="h-screen w-screen overflow-hidden bg-slate-50 text-slate-800">
+  <!-- App container -->
+  <div id="app" class="h-full grid grid-rows-[auto,1fr,auto]">
+    <!-- Top bar -->
+    <header class="flex items-center gap-2 px-3 sm:px-4 py-2 bg-white border-b border-slate-200">
+      <button id="toggleSidebar" class="rounded-xl px-3 py-2 text-sm font-medium bg-slate-100 hover:bg-slate-200 transition-fast" title="Toggle Library (T)">Library</button>
+      <h1 class="ml-1 text-lg sm:text-xl font-extrabold tracking-tight">Book<span class="text-indigo-600">Reader</span></h1>
+
+      <div class="ml-3 flex items-center gap-2">
+        <label class="sr-only" for="pdfUrl">PDF URL</label>
+        <input id="pdfUrl" type="url" placeholder="Paste PDF URL (may require CORS)" class="w-48 sm:w-72 md:w-[32rem] px-3 py-2 rounded-xl bg-slate-100 focus:bg-white border border-transparent focus:border-indigo-300 outline-none transition-fast" />
+        <button id="loadUrlBtn" class="px-3 py-2 rounded-xl text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-700 transition-fast">Open URL</button>
+        <label class="px-3 py-2 rounded-xl text-sm font-medium bg-slate-100 hover:bg-slate-200 cursor-pointer transition-fast">Open File
+          <input id="fileInput" type="file" accept="application/pdf" class="hidden" />
+        </label>
+      </div>
+
+      <div class="ml-auto flex items-center gap-2">
+        <button id="darkModeBtn" class="px-3 py-2 rounded-xl text-sm font-medium bg-slate-100 hover:bg-slate-200 transition-fast" title="Dark Mode (D)">Dark</button>
+        <button id="fullscreenBtn" class="px-3 py-2 rounded-xl text-sm font-medium bg-slate-100 hover:bg-slate-200 transition-fast" title="Fullscreen (F)">Fullscreen</button>
+      </div>
+    </header>
+
+    <!-- Middle: Sidebar + Reader -->
+    <div class="grid grid-cols-1 md:grid-cols-[280px,1fr] h-full">
+      <!-- Sidebar / Library / Thumbnails -->
+      <aside id="sidebar" class="hidden md:block border-r border-slate-200 bg-white h-full overflow-y-auto thin-scrollbar">
+        <div class="p-3 border-b border-slate-200">
+          <h2 class="text-sm font-semibold text-slate-600">Document</h2>
+          <div id="docMeta" class="mt-2 text-xs text-slate-500 space-y-0.5">
+            <div>Title: <span id="metaTitle" class="font-medium text-slate-700">—</span></div>
+            <div>Author: <span id="metaAuthor" class="font-medium text-slate-700">—</span></div>
+            <div>Pages: <span id="metaPages" class="font-medium text-slate-700">0</span></div>
+          </div>
+        </div>
+
+        <div class="p-3">
+          <h3 class="text-sm font-semibold text-slate-600 mb-2">Outline</h3>
+          <nav id="outline" class="text-sm text-slate-700 space-y-1"></nav>
+        </div>
+
+        <div class="px-3 pb-3">
+          <h3 class="text-sm font-semibold text-slate-600 mb-2">Thumbnails</h3>
+          <div id="thumbs" class="grid grid-cols-2 gap-2 pr-1 thin-scrollbar"></div>
+        </div>
+      </aside>
+
+      <!-- Reader -->
+      <main id="reader" class="relative h-full">
+        <!-- Controls -->
+        <div class="flex items-center gap-2 p-2 sm:p-3 bg-white border-b border-slate-200">
+          <button id="prevBtn" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 transition-fast" title="Previous Page (←)">Prev</button>
+          <div class="flex items-center gap-1 text-sm">
+            <input id="pageInput" type="number" min="1" value="1" class="w-16 px-2 py-2 rounded-lg bg-slate-100 focus:bg-white border border-transparent focus:border-indigo-300 outline-none transition-fast text-center" />
+            <span class="text-slate-500">/</span>
+            <span id="pageCount" class="font-medium">0</span>
+          </div>
+          <button id="nextBtn" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 transition-fast" title="Next Page (→)">Next</button>
+
+          <div class="h-6 w-px bg-slate-200 mx-1"></div>
+
+          <button id="zoomOut" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 transition-fast" title="Zoom Out (-)">−</button>
+          <span id="zoomLabel" class="min-w-14 text-center text-sm font-semibold">100%</span>
+          <button id="zoomIn" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 transition-fast" title="Zoom In (+)">+</button>
+          <button id="fitWidth" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 transition-fast" title="Fit Width (W)">Fit W</button>
+          <button id="fitPage" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 transition-fast" title="Fit Page (P)">Fit P</button>
+          <button id="rotateBtn" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 transition-fast" title="Rotate (R)">Rotate</button>
+
+          <div class="h-6 w-px bg-slate-200 mx-1"></div>
+
+          <button id="downloadBtn" class="px-3 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 transition-fast" title="Download current file">Download</button>
+
+          <div class="ml-auto w-48">
+            <div class="h-2 bg-slate-200 rounded-full overflow-hidden" title="Reading progress">
+              <div id="progressBar" class="h-full w-0 bg-indigo-500 transition-[width] duration-300"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Canvas area -->
+        <div id="viewportWrapper" class="relative h-[calc(100%-56px)] overflow-auto bg-slate-100 flex justify-center thin-scrollbar">
+          <div id="pageContainer" class="my-6 shadow-2xl rounded-lg overflow-hidden bg-white">
+            <canvas id="pageCanvas"></canvas>
+          </div>
+
+          <!-- First-time hint / Drop overlay -->
+          <div id="hint" class="absolute inset-4 md:inset-10 pointer-events-none flex items-center justify-center">
+            <div class="drop-overlay backdrop-blur bg-white/70 dark:bg-slate-900/70 border border-dashed border-slate-300 rounded-2xl p-6 md:p-10 text-center">
+              <h2 class="text-xl font-bold text-slate-700">Drop a PDF here</h2>
+              <p class="mt-1 text-slate-500">…or use <span class="font-semibold">Open File</span> / paste a URL above</p>
+              <p class="mt-2 text-xs text-slate-400">Note: Remote URLs must allow CORS</p>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Footer -->
+    <footer class="px-4 py-2 text-xs text-slate-500 bg-white border-t border-slate-200 flex items-center gap-2">
+      <span>Keyboard: ←/→ page · +/- zoom · 0 reset · R rotate · W fit width · P fit page · F fullscreen · D dark mode · T toggle library</span>
+    </footer>
+  </div>
+
+  <script>
+    // UI elements
+    const el = (id) => document.getElementById(id);
+    const pageCanvas = el('pageCanvas');
+    const ctx = pageCanvas.getContext('2d');
+    const pageInput = el('pageInput');
+    const pageCountEl = el('pageCount');
+    const zoomLabel = el('zoomLabel');
+    const progressBar = el('progressBar');
+    const hint = el('hint');
+    const sidebar = el('sidebar');
+
+    // State
+    let pdfDoc = null;
+    let currentPage = 1;
+    let scale = 1.1;
+    let rotation = 0;
+    let docId = null; // used for remembering last page
+    let currentBlobUrl = null;
+    let originalFilename = null;
+
+    const $ = {
+      prevBtn: el('prevBtn'),
+      nextBtn: el('nextBtn'),
+      zoomIn: el('zoomIn'),
+      zoomOut: el('zoomOut'),
+      fitWidth: el('fitWidth'),
+      fitPage: el('fitPage'),
+      rotateBtn: el('rotateBtn'),
+      downloadBtn: el('downloadBtn'),
+      pdfUrl: el('pdfUrl'),
+      loadUrlBtn: el('loadUrlBtn'),
+      fileInput: el('fileInput'),
+      darkModeBtn: el('darkModeBtn'),
+      fullscreenBtn: el('fullscreenBtn'),
+      toggleSidebar: el('toggleSidebar'),
+      viewportWrapper: el('viewportWrapper'),
+      pageContainer: el('pageContainer'),
+      metaTitle: el('metaTitle'),
+      metaAuthor: el('metaAuthor'),
+      metaPages: el('metaPages'),
+      thumbs: el('thumbs'),
+      outline: el('outline'),
+    };
+
+    function setProgress() {
+      if (!pdfDoc) { progressBar.style.width = '0%'; return; }
+      const pct = Math.round((currentPage / pdfDoc.numPages) * 100);
+      progressBar.style.width = pct + '%';
+    }
+
+    function updateZoomLabel() {
+      zoomLabel.textContent = Math.round(scale * 100) + '%';
+    }
+
+    function clampPage(n) {
+      if (!pdfDoc) return 1;
+      return Math.min(Math.max(n, 1), pdfDoc.numPages);
+    }
+
+    function rememberPage() {
+      if (!docId) return;
+      localStorage.setItem('bookreader:lastpage:' + docId, String(currentPage));
+    }
+
+    function restorePage() {
+      if (!docId) return;
+      const v = Number(localStorage.getItem('bookreader:lastpage:' + docId));
+      if (v && !Number.isNaN(v)) currentPage = clampPage(v);
+    }
+
+    async function renderPage(n) {
+      if (!pdfDoc) return;
+      currentPage = clampPage(n);
+      pageInput.value = currentPage;
+      setProgress();
+
+      const page = await pdfDoc.getPage(currentPage);
+      const viewport = page.getViewport({ scale, rotation });
+
+      // Fit container width if requested via pendingFitWidth
+      if (pendingFit === 'width') {
+        const maxW = $.viewportWrapper.clientWidth - 32; // padding margins allowance
+        scale = (maxW / viewport.width) * scale; // adjust to fit width once
+      } else if (pendingFit === 'page') {
+        const maxW = $.viewportWrapper.clientWidth - 32;
+        const maxH = $.viewportWrapper.clientHeight - 32 - 56; // subtract toolbar approx
+        const sw = maxW / viewport.width;
+        const sh = maxH / viewport.height;
+        scale = Math.min(sw, sh) * scale;
+      }
+      pendingFit = null;
+
+      const vp2 = page.getViewport({ scale, rotation });
+      pageCanvas.width = Math.floor(vp2.width);
+      pageCanvas.height = Math.floor(vp2.height);
+      $.pageContainer.style.width = pageCanvas.width + 'px';
+      $.pageContainer.style.height = pageCanvas.height + 'px';
+
+      updateZoomLabel();
+
+      hint.classList.add('hidden');
+      await page.render({ canvasContext: ctx, viewport: vp2 }).promise;
+    }
+
+    // Thumbnails
+    async function buildThumbnails() {
+      $.thumbs.innerHTML = '';
+      if (!pdfDoc) return;
+      const limit = pdfDoc.numPages; // could limit for very large docs
+      for (let i = 1; i <= limit; i++) {
+        const page = await pdfDoc.getPage(i);
+        const vp = page.getViewport({ scale: 0.2 });
+        const c = document.createElement('canvas');
+        c.width = Math.max(60, Math.floor(vp.width));
+        c.height = Math.max(80, Math.floor(vp.height));
+        const cx = c.getContext('2d');
+        await page.render({ canvasContext: cx, viewport: vp }).promise;
+
+        const wrap = document.createElement('button');
+        wrap.className = 'border rounded-lg overflow-hidden shadow hover:shadow-md transition-fast focus:outline-none focus:ring-2 focus:ring-indigo-300';
+        wrap.title = 'Page ' + i;
+        wrap.addEventListener('click', () => renderPage(i));
+        const img = new Image();
+        img.src = c.toDataURL('image/jpeg', 0.85);
+        img.alt = 'Page ' + i;
+        wrap.appendChild(img);
+        $.thumbs.appendChild(wrap);
+      }
+    }
+
+    // Outline (bookmarks)
+    async function buildOutline() {
+      $.outline.innerHTML = '';
+      if (!pdfDoc) return;
+      const outline = await pdfDoc.getOutline();
+      if (!outline) { $.outline.innerHTML = '<p class="text-slate-400">No outline</p>'; return; }
+
+      const mk = (items, depth = 0) => {
+        const ul = document.createElement('ul');
+        ul.className = depth ? 'ml-3 space-y-1' : 'space-y-1';
+        for (const it of items) {
+          const li = document.createElement('li');
+          const a = document.createElement('button');
+          a.className = 'text-left w-full px-2 py-1 rounded hover:bg-slate-100 transition-fast';
+          a.textContent = it.title || 'Untitled';
+          a.addEventListener('click', async () => {
+            if (it.dest) {
+              const dest = await pdfDoc.getDestination(it.dest);
+              if (dest) {
+                const [ref] = dest;
+                const pageIndex = await pdfDoc.getPageIndex(ref);
+                renderPage(pageIndex + 1);
+              }
+            }
+          });
+          li.appendChild(a);
+          if (it.items && it.items.length) li.appendChild(mk(it.items, depth + 1));
+          ul.appendChild(li);
+        }
+        return ul;
+      };
+      $.outline.appendChild(mk(outline));
+    }
+
+    function setMeta(title, author, pages) {
+      $.metaTitle.textContent = title || '—';
+      $.metaAuthor.textContent = author || '—';
+      $.metaPages.textContent = String(pages || 0);
+      pageCountEl.textContent = String(pages || 0);
+    }
+
+    function setDocId({ url, filename, info }) {
+      // Try to build a stable ID for remembering last page
+      docId = (info && (info.Fingerprint || info.PDFFormatVersion)) || url || filename || 'local';
+    }
+
+    async function loadPdfFromUrl(url) {
+      cleanupBlob();
+      const loading = pdfjsLib.getDocument({ url, withCredentials: false });
+      pdfDoc = await loading.promise;
+
+      const { info, metadata } = await pdfDoc.getMetadata().catch(() => ({ info: null, metadata: null }));
+      setDocId({ url, info });
+      setMeta(info?.Title || (new URL(url)).pathname.split('/').pop(), info?.Author, pdfDoc.numPages);
+      restorePage();
+      await renderPage(currentPage);
+      buildThumbnails();
+      buildOutline();
+
+      // Set download
+      $.downloadBtn.onclick = () => window.open(url, '_blank');
+    }
+
+    async function loadPdfFromFile(file) {
+      originalFilename = file.name || 'document.pdf';
+      const arrayBuffer = await file.arrayBuffer();
+      cleanupBlob();
+
+      // Create a blob URL for download later
+      const blob = new Blob([arrayBuffer], { type: 'application/pdf' });
+      currentBlobUrl = URL.createObjectURL(blob);
+
+      const loading = pdfjsLib.getDocument({ data: arrayBuffer });
+      pdfDoc = await loading.promise;
+      const { info } = await pdfDoc.getMetadata().catch(() => ({ info: null }));
+      setDocId({ filename: originalFilename, info });
+      setMeta(info?.Title || originalFilename, info?.Author, pdfDoc.numPages);
+      restorePage();
+      await renderPage(currentPage);
+      buildThumbnails();
+      buildOutline();
+
+      // Download handler
+      $.downloadBtn.onclick = () => {
+        const a = document.createElement('a');
+        a.href = currentBlobUrl;
+        a.download = originalFilename || 'document.pdf';
+        a.click();
+      };
+    }
+
+    function cleanupBlob() {
+      if (currentBlobUrl) { URL.revokeObjectURL(currentBlobUrl); currentBlobUrl = null; }
+      originalFilename = null;
+    }
+
+    // Fit helpers
+    let pendingFit = null; // 'width' | 'page' | null (applied on next render)
+
+    // Controls
+    $.prevBtn.addEventListener('click', () => { if (!pdfDoc) return; renderPage(currentPage - 1).then(rememberPage); });
+    $.nextBtn.addEventListener('click', () => { if (!pdfDoc) return; renderPage(currentPage + 1).then(rememberPage); });
+    pageInput.addEventListener('change', () => { if (!pdfDoc) return; const n = parseInt(pageInput.value, 10) || 1; renderPage(n).then(rememberPage); });
+
+    $.zoomIn.addEventListener('click', () => { if (!pdfDoc) return; scale = Math.min(scale * 1.15, 6); renderPage(currentPage); });
+    $.zoomOut.addEventListener('click', () => { if (!pdfDoc) return; scale = Math.max(scale / 1.15, 0.2); renderPage(currentPage); });
+    $.fitWidth.addEventListener('click', () => { if (!pdfDoc) return; pendingFit = 'width'; renderPage(currentPage); });
+    $.fitPage.addEventListener('click', () => { if (!pdfDoc) return; pendingFit = 'page'; renderPage(currentPage); });
+    $.rotateBtn.addEventListener('click', () => { if (!pdfDoc) return; rotation = (rotation + 90) % 360; renderPage(currentPage); });
+
+    $.downloadBtn.addEventListener('click', () => {}); // set during load
+
+    $.loadUrlBtn.addEventListener('click', () => {
+      const url = $.pdfUrl.value.trim();
+      if (url) loadPdfFromUrl(url).catch(err => alert('Failed to load URL. Note: The server must allow CORS.\n\n' + err));
+    });
+
+    $.fileInput.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (file) loadPdfFromFile(file).catch(err => alert('Failed to open file: ' + err));
+      e.target.value = '';
+    });
+
+    // Dark mode toggle
+    let dark = false;
+    $.darkModeBtn.addEventListener('click', toggleDark);
+    function toggleDark() {
+      dark = !dark;
+      document.documentElement.classList.toggle('dark', dark);
+      document.body.classList.toggle('bg-slate-900', dark);
+      document.body.classList.toggle('text-slate-100', dark);
+      document.querySelectorAll('.bg-white').forEach(el => { el.classList.toggle('bg-white', !dark); el.classList.toggle('bg-slate-800', dark); });
+      document.querySelectorAll('.text-slate-800').forEach(el => { el.classList.toggle('text-slate-800', !dark); el.classList.toggle('text-slate-100', dark); });
+      document.querySelectorAll('.border-slate-200').forEach(el => { el.classList.toggle('border-slate-200', !dark); el.classList.toggle('border-slate-700', dark); });
+    }
+
+    // Fullscreen
+    $.fullscreenBtn.addEventListener('click', () => {
+      const target = document.documentElement;
+      if (!document.fullscreenElement) target.requestFullscreen?.(); else document.exitFullscreen?.();
+    });
+
+    // Sidebar toggle
+    $.toggleSidebar.addEventListener('click', () => {
+      sidebar.classList.toggle('hidden');
+    });
+
+    // Drag & Drop
+    const preventDefaults = (e) => { e.preventDefault(); e.stopPropagation(); };
+    ['dragenter','dragover','dragleave','drop'].forEach(eventName => {
+      ['reader','viewportWrapper','pageContainer'].forEach(id => {
+        const n = el(id);
+        n.addEventListener(eventName, preventDefaults, false);
+      });
+    });
+    ['dragenter','dragover'].forEach(evt => {
+      el('viewportWrapper').addEventListener(evt, () => hint.classList.remove('hidden'));
+    });
+    ['dragleave','drop'].forEach(evt => {
+      el('viewportWrapper').addEventListener(evt, () => hint.classList.add('hidden'));
+    });
+    el('viewportWrapper').addEventListener('drop', (e) => {
+      const dt = e.dataTransfer;
+      if (!dt) return;
+      const files = dt.files;
+      if (files && files.length) {
+        const file = files[0];
+        if (file.type === 'application/pdf') loadPdfFromFile(file);
+      } else {
+        // Maybe a URL drag
+        const url = dt.getData('URL') || dt.getData('text/plain');
+        if (url && url.startsWith('http')) loadPdfFromUrl(url);
+      }
+    });
+
+    // Keyboard shortcuts
+    window.addEventListener('keydown', (e) => {
+      if (!pdfDoc) return;
+      if (['INPUT','TEXTAREA'].includes(document.activeElement.tagName)) return;
+      switch (e.key) {
+        case 'ArrowLeft': e.preventDefault(); renderPage(currentPage - 1).then(rememberPage); break;
+        case 'ArrowRight': e.preventDefault(); renderPage(currentPage + 1).then(rememberPage); break;
+        case '+': case '=': scale = Math.min(scale * 1.15, 6); renderPage(currentPage); break;
+        case '-': scale = Math.max(scale / 1.15, 0.2); renderPage(currentPage); break;
+        case '0': scale = 1.1; renderPage(currentPage); break;
+        case 'r': case 'R': rotation = (rotation + 90) % 360; renderPage(currentPage); break;
+        case 'w': case 'W': pendingFit = 'width'; renderPage(currentPage); break;
+        case 'p': case 'P': pendingFit = 'page'; renderPage(currentPage); break;
+        case 'f': case 'F': if (!document.fullscreenElement) document.documentElement.requestFullscreen?.(); else document.exitFullscreen?.(); break;
+        case 'd': case 'D': toggleDark(); break;
+        case 't': case 'T': sidebar.classList.toggle('hidden'); break;
+      }
+    });
+
+    // Resize handler (if container changes size after fit)
+    let resizeTimeout = null;
+    window.addEventListener('resize', () => {
+      if (!pdfDoc) return;
+      clearTimeout(resizeTimeout);
+      resizeTimeout = setTimeout(() => {
+        if ($.viewportWrapper.clientWidth < pageCanvas.width + 64) { pendingFit = 'width'; renderPage(currentPage); }
+      }, 150);
+    });
+
+    // Initial state
+    setMeta(null, null, 0);
+    updateZoomLabel();
+  </script>
+</body>
+</html>
